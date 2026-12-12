@@ -1372,19 +1372,84 @@ document.querySelectorAll(".fbtn").forEach(b=>{
 let chartTimeline, chartType, chartDur;
 const DAY = 86400000;
 function fmtD(iso){ return iso.slice(5).replace("-","."); }
+
+/* 时间轴标签避让：先把每根色条的像素位置算出来，再给每个文字找一个
+   不压住任何色条、也不压住已放好的文字的位置（右 → 左 → 条内） */
+let tlCache = { key:"", place:null };
+function tlTextW(s, fs){
+  let w = 0;
+  for(const ch of s) w += /[\u2e80-\u9fff\uff00-\uffef]/.test(ch) ? fs : fs*0.56;
+  return w;
+}
+function tlHit(a,b){ return !(a[2] < b[0] || a[0] > b[2] || a[3] < b[1] || a[1] > b[3]); }
+function tlLayout(api, data, laneH){
+  const geoms = data.map(d=>{
+    const cat = d.value[1];
+    const x0 = api.coord([d.value[0], cat]);
+    const x1 = api.coord([d.value[2], cat]);
+    const rows = d.value[5], row = d.value[4];
+    const barH = rows > 1 ? Math.max(9, Math.min(14, laneH/rows - 5)) : 18;
+    const gapY = rows > 1 ? 4 : 0;
+    const cy = x0[1] + (row - (rows-1)/2) * (barH + gapY);
+    return { x:x0[0], w:Math.max(x1[0]-x0[0], 3), cy, barH, name:d.name };
+  });
+  const W = api.getWidth();
+  const boxes = geoms.map(g=>[ g.x-2, g.cy-g.barH/2-2, g.x+g.w+2, g.cy+g.barH/2+2 ]);
+  const place = [];
+  geoms.forEach((g,i)=>{
+    const tw = tlTextW(g.name, 11);
+    const cands = [
+      { x:g.x+g.w+6, align:"left",  fill:"#93798C" },
+      { x:g.x-6,     align:"right", fill:"#93798C" },
+      { x:g.x+g.w-7, align:"right", fill:"#FFFFFF", need:tw+14 }
+    ];
+    let chosen = null;
+    for(const c of cands){
+      if(c.need && g.w < c.need) continue;
+      const bx = c.align === "left" ? [c.x, c.x+tw] : [c.x-tw, c.x];
+      const box = [ bx[0]-2, g.cy-8, bx[1]+2, g.cy+8 ];
+      if(box[0] < 2 || box[2] > W-2) continue;
+      if(boxes.some(b=>tlHit(box,b))) continue;
+      chosen = { x:c.x, align:c.align, fill:c.fill, box };
+      break;
+    }
+    if(!chosen){
+      const bx = [g.x+g.w+6, g.x+g.w+6+tw];
+      chosen = { x:bx[0], align:"left", fill:"#93798C", box:[ bx[0]-2, g.cy-8, bx[1]+2, g.cy+8 ] };
+    }
+    boxes.push(chosen.box);
+    place[i] = chosen;
+  });
+  return place;
+}
 function updateCharts(list){
   /* --- 时间轴：全量数据（固定30天窗口展示） --- */
   if(!chartTimeline) chartTimeline = echarts.init(document.getElementById("chartTimeline"));
   const cats = ["塌房","反转","对撕","恋情","翻车","行业"];
   const catIdx = {}; cats.forEach((c,i)=>catIdx[c]=i);
   const yOf = g => catIdx[g.type];
-  const tData = RAW.map(g=>({
-    value:[ (new Date(g.start).getTime()-D0)/DAY, yOf(g), (new Date(g.end).getTime()-D0)/DAY, yOf(g) ],
-    itemStyle:{ color:TYPE_COLOR[g.type], borderRadius:6 },
-    name: g.name
+  /* 同一泳道里时间重叠的事件会被画在同一条线上，色条与标签就叠在一起：
+     这里先按"行"打包，重叠的事件分到子行，再各自画色条 + 文字 */
+  const laneRows = {};
+  const packed = RAW.map(g=>{
+    const s = (new Date(g.start).getTime()-D0)/DAY;
+    const e = (new Date(g.end).getTime()-D0)/DAY;
+    const rows = laneRows[g.type] || (laneRows[g.type]=[]);
+    let r = 0;
+    while(rows[r] !== undefined && s <= rows[r] + 0.6) r++;   // 留 0.6 天视觉间隙
+    rows[r] = e;
+    return { g, s, e, row:r };
+  });
+  const rowCount = {};
+  Object.keys(laneRows).forEach(t=>{ rowCount[t] = laneRows[t].length; });
+
+  const tData = packed.map(p=>({
+    value:[ p.s, yOf(p.g), p.e, yOf(p.g), p.row, rowCount[p.g.type] ],
+    itemStyle:{ color:TYPE_COLOR[p.g.type] },
+    name: p.g.name
   }));
   chartTimeline.setOption({
-    grid:{left:6, right:16, top:12, bottom:8, containLabel:true},
+    grid:{left:6, right:20, top:12, bottom:8, containLabel:true},
     xAxis:{type:"value", min:0, max:30,
       axisLabel:{color:"#93798C", fontFamily:"Noto Sans SC", fontSize:11, formatter:v=>{
         const d = new Date(D0 + v*DAY);
@@ -1396,15 +1461,29 @@ function updateCharts(list){
     series:[{
       type:"custom",
       renderItem:(params, api)=>{
-        const x0 = api.coord([api.value(0), api.value(1)]);
-        const x1 = api.coord([api.value(2), api.value(3)]);
-        const w = x1[0] - x0[0];
-        return { type:"rect", shape:{x:x0[0], y:x0[1]-9, width:Math.max(w,4), height:18},
-          style: api.style() };
+        const laneH = api.size([0,1])[1];
+        const key = Math.round(api.getWidth())+"x"+Math.round(api.getHeight())+"x"+Math.round(laneH);
+        if(tlCache.key !== key){ tlCache.key = key; tlCache.place = tlLayout(api, tData, laneH); }
+        const d = tData[params.dataIndex];
+        const cat = api.value(1);
+        const x0 = api.coord([api.value(0), cat]);
+        const x1 = api.coord([api.value(2), cat]);
+        const rows = api.value(5), row = api.value(4);
+        const barH = rows > 1 ? Math.max(9, Math.min(14, laneH/rows - 5)) : 18;
+        const gapY = rows > 1 ? 4 : 0;
+        const cy = x0[1] + (row - (rows-1)/2) * (barH + gapY);
+        const x = x0[0], w = Math.max(x1[0]-x0[0], 3);
+        const pl = tlCache.place[params.dataIndex];
+        return { type:"group", children:[
+          { type:"rect", shape:{ x:x, y:cy-barH/2, width:w, height:barH, r:barH/2 },
+            style:{ fill:d.itemStyle.color } },
+          { type:"text", style:{ text:d.name, x:pl.x, y:cy, fill:pl.fill,
+              font:"700 11px 'Noto Sans SC',sans-serif",
+              textAlign:pl.align, textVerticalAlign:"middle" } }
+        ]};
       },
       encode:{ x:[0,2], y:1 },
-      data:tData,
-      label:{show:true, position:"right", fontSize:11, fontWeight:700, color:"#93798C", fontFamily:"Noto Sans SC", formatter:p=>p.data.name}
+      data:tData
     }],
     tooltip:{trigger:"item", confine:true, backgroundColor:"#fff", borderColor:"#F4E8EE",
       textStyle:{color:"#5F4B5B", fontFamily:"Noto Sans SC"},
